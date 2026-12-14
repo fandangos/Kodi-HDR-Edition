@@ -235,14 +235,20 @@ protected:
   // RPUs whose base layer has not been demuxed yet, keyed by timestamp.
   std::deque<std::pair<double, std::vector<uint8_t>>> m_dvP7EarlyRpu;
   // Deep enough for any real interleave; past this the oldest frame is emitted
-  // unpaired rather than let the video stream starve.
-  static constexpr size_t DVP7_MAX_PENDING = 8;
+  // unpaired rather than let the video stream starve. 8 left ~140 frames unpaired right
+  // after a UHD title started (Fargo, blNoEl == elNoBl, i.e. the RPUs arrived but too
+  // late), so allow about one second of interleave.
+  static constexpr size_t DVP7_MAX_PENDING = 24;
+  // Most recent converted RPU, reused for a frame whose own RPU never arrived so the
+  // decoder never sees a Dolby Vision frame without metadata.
+  std::vector<uint8_t> m_dvP7LastRpu;
 
   // diagnostics for the merge
   uint64_t m_dvP7MergedCount = 0;  // BL frames emitted with their own converted RPU
   uint64_t m_dvP7NoRpuCount = 0;   // BL frames whose paired EL carried no usable RPU
   uint64_t m_dvP7BlNoElCount = 0;  // BL frames emitted unpaired - the defect metric
   uint64_t m_dvP7ElNoBlCount = 0;  // RPUs discarded without ever finding their frame
+  uint64_t m_dvP7ReusedCount = 0;  // unpaired BL frames that got the previous RPU
   uint64_t m_dvP7LastLogCount = 0;
 #endif
 

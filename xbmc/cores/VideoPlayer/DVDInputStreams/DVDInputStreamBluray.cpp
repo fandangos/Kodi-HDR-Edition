@@ -1076,6 +1076,13 @@ void CDVDInputStreamBluray::OverlayClear(SPlane& plane, int x, int y, int w, int
 #endif
 }
 
+namespace
+{
+// A visible menu that has gone blank is held this long (animated menus empty their plane between
+// frames). also evaluated in IsInMenu(), see there.
+constexpr auto MENU_GONE_AFTER = std::chrono::milliseconds(500);
+} // namespace
+
 void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
 {
 #if(BD_OVERLAY_INTERFACE_VERSION >= 2)
@@ -1101,7 +1108,7 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
   // menu the instant a pixel is opaque; let a menu that has gone blank hold for MENU_GONE_AFTER,
   // because animated menus empty their plane between frames and would otherwise flicker
   // dozens of times a second - which flaps the keymap window and the seek guard.
-  constexpr auto MENU_GONE_AFTER = std::chrono::milliseconds(500);
+  const bool wasVisible = m_hasOverlay;
   if (AnythingVisible())
   {
     m_hasOverlay = true;
@@ -1115,6 +1122,8 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
     else if (now - m_menuGoneAt >= MENU_GONE_AFTER)
       m_hasOverlay = false;
   }
+  if (m_hasOverlay != wasVisible)
+    CLog::Log(LOGINFO, "CDVDInputStreamBluray - disc menu {}", m_hasOverlay ? "visible" : "hidden");
 #endif
 }
 
@@ -1708,6 +1717,18 @@ bool CDVDInputStreamBluray::IsInMenu()
   // OverlayFlush()/OverlayClose() via AnythingVisible(). m_menu (libbluray's BD_EVENT_MENU) is
   // deliberately NOT consulted: some discs fire it once when the title loads and never clear
   // it, which pins the player "in a menu" for the whole feature and disables seeking.
+  //
+  // the hold above was only released by a *later* OverlayFlush(). BD-J discs
+  // (e.g. The Thing) blank their plane once when the feature starts and then never flush again, so
+  // the flag stayed "in a menu" for the whole film: OK went to an invisible menu instead of the OSD.
+  // Release the hold by time here as well.
+  if (m_hasOverlay && m_menuGoneAt != std::chrono::steady_clock::time_point{} &&
+      std::chrono::steady_clock::now() - m_menuGoneAt >= MENU_GONE_AFTER)
+  {
+    m_hasOverlay = false;
+    m_menuGoneAt = {};
+    CLog::Log(LOGINFO, "CDVDInputStreamBluray - disc menu hidden (plane stayed blank)");
+  }
   return m_hasOverlay;
 }
 

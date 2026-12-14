@@ -73,15 +73,12 @@ void CTimeUtils::UpdateFrameTime(bool flip)
   auto now = std::chrono::steady_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime);
 
-  unsigned int currentTime = duration.count();
-  unsigned int last = frameTime;
-  while (frameTime < currentTime)
-  {
-    frameTime += (unsigned int)(1000 / CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
-    // observe wrap around
-    if (frameTime < last)
-      break;
-  }
+  // the frame clock is the real clock (ms). Stepping by int(1000 / fps)
+  // (16 ms at 59.94 Hz instead of 16.68) made the GUI clock fall behind and catch up with a double
+  // step every ~24 frames - scrolling rows jerked ~2.5x per second. Was a binary patch before
+  // (service.d/kodi_patch.sh), now in source.
+  (void)flip;
+  frameTime = static_cast<unsigned int>(duration.count());
 }
 
 unsigned int CTimeUtils::GetFrameTime()

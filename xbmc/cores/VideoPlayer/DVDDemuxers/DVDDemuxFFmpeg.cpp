@@ -36,6 +36,7 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -93,6 +94,19 @@ double DoviPairingKey(const DemuxPacket* pkt)
   if (pkt->pts != DVD_NOPTS_VALUE)
     return pkt->pts;
   return pkt->dts;
+}
+
+// Both layers carry the same 90 kHz timestamp, but each is converted to Kodi's
+// microsecond clock on its own, so exact double equality is brittle. Anything within a
+// few milliseconds is the same frame: at the highest UHD frame rate (60p) frames are
+// still ~16.7 ms apart.
+constexpr double DOVI_PAIRING_TOLERANCE = 0.005 * DVD_TIME_BASE;
+
+bool DoviKeysMatch(double a, double b)
+{
+  if (a == DVD_NOPTS_VALUE || b == DVD_NOPTS_VALUE)
+    return false;
+  return std::abs(a - b) <= DOVI_PAIRING_TOLERANCE;
 }
 #endif
 
@@ -1394,7 +1408,7 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
               const double blKey = DoviPairingKey(pPacket);
               for (auto it = m_dvP7EarlyRpu.begin(); it != m_dvP7EarlyRpu.end(); ++it)
               {
-                if (it->first == blKey)
+                if (DoviKeysMatch(it->first, blKey))
                 {
                   entry.rpu = std::move(it->second);
                   entry.resolved = true;
@@ -1418,9 +1432,9 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
               // their metadata. queued/rpuq show how deep the disc's interleave runs.
               CLog::Log(LOGINFO,
                         "CDVDDemuxFFmpeg DoVi P7 merge stats: merged={} noRpu={} blNoEl={} "
-                        "elNoBl={} queued={} rpuq={}",
+                        "elNoBl={} rpuReused={} queued={} rpuq={}",
                         m_dvP7MergedCount, m_dvP7NoRpuCount, m_dvP7BlNoElCount, m_dvP7ElNoBlCount,
-                        m_dvP7Pending.size(), m_dvP7EarlyRpu.size());
+                        m_dvP7ReusedCount, m_dvP7Pending.size(), m_dvP7EarlyRpu.size());
             }
           }
 #endif
@@ -1843,6 +1857,8 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
   m_dvP7BlIndex = -1;
   m_dvP7ElIndex = -1;
   ClearDoviPending();
+  // A new program/title: don't lend the previous title's metadata to this one.
+  m_dvP7LastRpu.clear();
 #endif
 
   // add the ffmpeg streams to our own stream map
@@ -3204,7 +3220,7 @@ bool CDVDDemuxFFmpeg::ResolveDoviPending(double key, std::vector<uint8_t>& rpuNa
       continue;
     // With no usable timestamp on either side there is nothing to match on, so fall
     // back to demux order and take the oldest frame still waiting.
-    if (key == DVD_NOPTS_VALUE || DoviPairingKey(e.bl) == key)
+    if (key == DVD_NOPTS_VALUE || DoviKeysMatch(DoviPairingKey(e.bl), key))
     {
       e.rpu = std::move(rpuNal);
       e.resolved = true;
@@ -3234,6 +3250,7 @@ DemuxPacket* CDVDDemuxFFmpeg::DrainDoviPending()
   if (!e.rpu.empty())
   {
     m_dvP7MergedCount++;
+    m_dvP7LastRpu = e.rpu;
     return MergeDoviRpu(e.bl, e.rpu);
   }
 
@@ -3241,6 +3258,23 @@ DemuxPacket* CDVDDemuxFFmpeg::DrainDoviPending()
   // it. This counter is the health of the merge and should sit at ~0.
   if (!e.resolved)
     m_dvP7BlNoElCount++;
+
+  // A Dolby Vision frame without an RPU makes the display drop out of Dolby Vision and
+  // re-enter it a moment later (black screen + DV logo). Never send one: carry the
+  // most recent RPU forward. Neighbouring frames' dynamic metadata differs very little,
+  // so a few frames with a borrowed RPU are invisible, while a mode switch is not.
+  // Before the first own RPU has been seen, borrow the nearest one still queued.
+  const std::vector<uint8_t>* fallback = nullptr;
+  if (!m_dvP7LastRpu.empty())
+    fallback = &m_dvP7LastRpu;
+  else if (!m_dvP7EarlyRpu.empty())
+    fallback = &m_dvP7EarlyRpu.front().second;
+
+  if (fallback)
+  {
+    m_dvP7ReusedCount++;
+    return MergeDoviRpu(e.bl, *fallback);
+  }
   return e.bl;
 }
 
